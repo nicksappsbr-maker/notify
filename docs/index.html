@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Espelho de notificações</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 0 auto; padding: 24px 16px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; font: inherit; }
+  button { padding: 8px 14px; font: inherit; margin: 8px 8px 0 0; cursor: pointer; }
+  li { list-style: none; border: 1px solid #8884; border-radius: 8px; padding: 10px 14px; margin-top: 10px; overflow-wrap: anywhere; }
+  ul { padding: 0; }
+  small { opacity: .7; }
+  p.text { margin: 4px 0 0; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Espelho de notificações</h1>
+<input id="code" type="password" placeholder="Cole aqui o código de pareamento" autocomplete="off">
+<button id="connect">Conectar</button>
+<button id="forget">Esquecer código</button>
+<p id="status">Desconectado.</p>
+<ul id="list"></ul>
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+  del: k => { try { localStorage.removeItem(k); } catch {} }
+};
+let source = null, unread = 0;
+const seen = new Set();
+
+const fromB64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+
+async function decrypt(payload, key) {
+  const data = fromB64(payload);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12) }, key, data.slice(12));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+function show(n) {
+  const li = document.createElement('li');
+  const head = document.createElement('small');
+  head.textContent = `${n.app} · ${new Date(n.time).toLocaleTimeString('pt-BR')}`;
+  const title = document.createElement('div');
+  title.style.fontWeight = '600';
+  title.textContent = n.title;
+  const text = document.createElement('p');
+  text.className = 'text';
+  text.textContent = n.text;
+  li.append(head, title, text);
+  $('list').prepend(li);
+  while ($('list').children.length > 50) $('list').lastChild.remove();
+
+  if (window.Notification && Notification.permission === 'granted') {
+    const popup = new Notification(`${n.app}: ${n.title}`, { body: n.text });
+    popup.onclick = () => { window.focus(); popup.close(); };
+  }
+  if (document.hidden) document.title = `(${++unread}) Espelho de notificações`;
+}
+
+async function connect() {
+  const code = $('code').value.trim();
+  const match = code.match(/^(esp_[\w-]{24})\.([\w-]{43})$/);
+  if (!match) { $('status').textContent = 'Código inválido.'; return; }
+  if (window.Notification && Notification.permission === 'default') Notification.requestPermission();
+
+  const key = await crypto.subtle.importKey('raw', fromB64(match[2]), 'AES-GCM', false, ['decrypt']);
+  store.set('code', code);
+  if (source) source.close();
+  source = new EventSource(`https://ntfy.sh/${match[1]}/sse`);
+  source.onopen = () => {
+    const blocked = !window.Notification || Notification.permission === 'denied';
+    $('status').textContent = blocked
+      ? 'Conectado, mas o navegador está bloqueando os avisos.'
+      : 'Conectado. Deixe esta aba aberta.';
+  };
+  source.onerror = () => { $('status').textContent = 'Sem conexão, tentando de novo…'; };
+  source.onmessage = async e => {
+    try {
+      const msg = JSON.parse(e.data);
+      if (seen.has(msg.id)) return;
+      seen.add(msg.id);
+      show(await decrypt(msg.message, key));
+    } catch { /* mensagem que não é nossa */ }
+  };
+}
+
+$('connect').onclick = connect;
+$('forget').onclick = () => {
+  store.del('code');
+  if (source) source.close();
+  $('code').value = '';
+  $('list').textContent = '';
+  $('status').textContent = 'Desconectado.';
+};
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { unread = 0; document.title = 'Espelho de notificações'; }
+});
+const saved = store.get('code');
+if (saved) { $('code').value = saved; connect(); }
+</script>
+</body>
+</html>
